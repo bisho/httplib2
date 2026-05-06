@@ -1,0 +1,76 @@
+{
+  "scan_metadata": {
+    "repository": "bisho/httplib2",
+    "branch": "cursor/at-rest-security-review-5050",
+    "base_branch": "master",
+    "scan_date": "2026-05-06T23:04:47.924Z",
+    "trigger": "scheduled_cron",
+    "scanner": "at-rest-security-review-agent"
+  },
+  "summary": {
+    "total_findings": 4,
+    "critical": 1,
+    "high": 2,
+    "medium": 1,
+    "slack_delivery": "FAILED — Cursor bot not in #topic-security channel"
+  },
+  "findings": [
+    {
+      "severity": "critical",
+      "location": "python2/httplib2/cacerts.txt, python3/httplib2/cacerts.txt",
+      "description": "The bundled CA certificate bundle (`cacerts.txt`) contains certificates from Certificate Authorities that have been distrusted, revoked, or expired by all major browsers and OS trust stores. Notably: **StartCom** (distrusted by Mozilla, Chrome, Apple in 2017 due to the WoSign fraudulent certificate issuance incident), **Equifax Secure CA** (expired 2018), **GTE CyberTrust** (expired), **ValiCert** (expired), **TC TrustCenter** (dissolved), and **America Online** (expired). An attacker who obtains a certificate from any of these distrusted CAs — which is feasible since their private keys may be compromised or they issued certificates improperly — can impersonate any HTTPS server to httplib2 clients.",
+      "impact": "An attacker with a certificate signed by a distrusted-but-still-bundled CA (e.g., StartCom/WoSign) can perform a man-in-the-middle attack against any httplib2 HTTPS connection. The attacker can intercept, read, and modify all traffic including authentication credentials, API keys, and sensitive data. This affects every user of httplib2 that relies on the default `ca_certs` setting (the vast majority).",
+      "verified": true,
+      "attack_path": "1. Attacker obtains a TLS certificate signed by StartCom (distrusted since 2017 for the WoSign incident, but still trusted by httplib2's bundled CA store).\n2. Victim application uses httplib2 with default `ca_certs` (the bundled `cacerts.txt`).\n3. Attacker performs network-level MITM (e.g., ARP spoofing, DNS hijacking, BGP hijack, or rogue WiFi).\n4. When the victim's httplib2 client connects to any HTTPS endpoint, the attacker presents the fraudulent certificate.\n5. httplib2 validates the certificate against its bundled `cacerts.txt`, finds the StartCom root CA, and accepts the connection.\n6. Attacker decrypts all traffic, captures credentials, modifies responses.",
+      "evidence": [
+        "python2/httplib2/cacerts.txt:1142 - StartCom Certification Authority (distrusted 2017)",
+        "python2/httplib2/cacerts.txt:2051 - StartCom Certification Authority (second copy)",
+        "python2/httplib2/cacerts.txt:2102 - StartCom Certification Authority G2",
+        "python2/httplib2/cacerts.txt:78 - Equifax Secure Certificate Authority (expired 2018)",
+        "python2/httplib2/__init__.py:192-195 - Default CA_CERTS points to bundled cacerts.txt",
+        "python3/httplib2/__init__.py:126-128 - Same for Python 3"
+      ],
+      "remediation": "1. **Immediately remove distrusted CAs** from `cacerts.txt`: StartCom, WoSign, Equifax, GTE CyberTrust, ValiCert, TC TrustCenter, America Online.\n2. **Prefer system trust store**: Use `ssl.create_default_context()` which loads the OS trust store, rather than a bundled CA file. This ensures the trust store stays current with OS-level updates.\n3. **If bundling is required**: Use Mozilla's CA bundle via the `certifi` package, which is actively maintained.\n\n```python\n# Recommended fix for Python 3 path:\nimport ssl\ncontext = ssl.create_default_context()  # uses system trust store\n# OR\nimport certifi\ncontext.load_verify_locations(certifi.where())\n```",
+      "poc_video_notes": "PoC video not feasible — demonstrating a MITM attack requires network infrastructure (attacker-controlled router, DNS server, and a certificate from a distrusted CA). The vulnerability is verified through static analysis: the distrusted CAs are present in the bundled trust store and httplib2 uses them by default."
+    },
+    {
+      "severity": "high",
+      "location": "python3/httplib2/__init__.py:841",
+      "description": "The Python 3 HTTPS connection class hardcodes `ssl.PROTOCOL_TLSv1` when creating the SSL context, which restricts connections to TLS 1.0 only. TLS 1.0 was deprecated by RFC 8996 (March 2021) due to known vulnerabilities including susceptibility to BEAST and Lucky Thirteen attacks. This also **prevents negotiation of TLS 1.2 and TLS 1.3**, meaning connections to modern servers that require TLS 1.2+ will fail entirely.",
+      "impact": "Two-fold impact: (1) **Downgraded security**: All HTTPS connections use TLS 1.0, which has known cryptographic weaknesses exploitable by sophisticated attackers (BEAST, Lucky Thirteen). (2) **Broken connectivity**: Connections to servers that have disabled TLS 1.0 (as recommended by PCI DSS and NIST) will fail, potentially causing application outages or forcing users to disable certificate validation entirely.",
+      "verified": true,
+      "attack_path": "1. Application uses httplib2 on Python 3 to make HTTPS requests.\n2. httplib2 creates an SSLContext with `ssl.PROTOCOL_TLSv1` (line 841), forcing TLS 1.0.\n3. **Attack scenario A (BEAST)**: Attacker in MITM position exploits the BEAST vulnerability in TLS 1.0's CBC cipher suites to decrypt session cookies or authentication tokens.\n4. **Attack scenario B (availability)**: Server requires TLS 1.2+. httplib2 cannot negotiate, connection fails. Developer sets `disable_ssl_certificate_validation=True` as a workaround, completely disabling all TLS verification.\n5. Either path results in compromised confidentiality of HTTPS traffic.",
+      "evidence": [
+        "python3/httplib2/__init__.py:841 - context = ssl.SSLContext(ssl.PROTOCOL_TLSv1)"
+      ],
+      "remediation": "Replace the hardcoded `ssl.PROTOCOL_TLSv1` with `ssl.PROTOCOL_TLS` (or `ssl.PROTOCOL_TLS_CLIENT` on Python 3.6+) and set minimum version to TLS 1.2:\n\n```python\n# Replace line 841:\n# OLD: context = ssl.SSLContext(ssl.PROTOCOL_TLSv1)\n# NEW:\ncontext = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)\ncontext.minimum_version = ssl.TLSVersion.TLSv1_2\n```",
+      "poc_video_notes": "PoC video not feasible — requires a controlled TLS server and MITM setup. Verified through code inspection: `ssl.PROTOCOL_TLSv1` is confirmed deprecated and limits negotiation to TLS 1.0 only."
+    },
+    {
+      "severity": "high",
+      "location": "python2/httplib2/__init__.py:70-80",
+      "description": "The Python 2 SSL wrapper uses `ssl.wrap_socket()` without specifying an `ssl_version` parameter, defaulting to `SSLv23`. The code comments on line 76-78 acknowledge this limitation. On Python 2.6 and early 2.7, the SSLv23 method allows the server (or a MITM attacker) to negotiate down to SSLv3, which is vulnerable to the POODLE attack (CVE-2014-3566). Unlike the Python 3 path which at least creates an SSLContext, the Python 2 path uses the legacy `ssl.wrap_socket()` API with no way to set `OP_NO_SSLv3`.",
+      "impact": "A man-in-the-middle attacker can force a protocol downgrade to SSLv3 and then exploit the POODLE vulnerability to decrypt sensitive data one byte at a time. This affects authentication credentials, session tokens, and any sensitive data transmitted over HTTPS. POODLE (CVE-2014-3566) is a well-known, practical attack with publicly available exploit tools.",
+      "verified": true,
+      "attack_path": "1. Victim application uses httplib2 on Python 2 to make HTTPS requests.\n2. httplib2 calls `ssl.wrap_socket()` with default SSLv23 protocol (line 79).\n3. Attacker in MITM position intercepts the TLS handshake.\n4. Attacker performs a version rollback attack, injecting TLS alerts to force the client and server to fall back to SSLv3.\n5. Once SSLv3 is negotiated, attacker exploits the POODLE padding oracle in CBC cipher suites.\n6. Attacker decrypts sensitive bytes (e.g., session cookies) from the encrypted stream.",
+      "evidence": [
+        "python2/httplib2/__init__.py:76-80 - Comment acknowledges SSLv23 default and lack of version control",
+        "python2/httplib2/__init__.py:79 - ssl.wrap_socket() with no ssl_version parameter"
+      ],
+      "remediation": "Use an SSLContext with explicit protocol version restrictions:\n\n```python\n# Replace the _ssl_wrap_socket function:\ndef _ssl_wrap_socket(sock, key_file, cert_file, disable_validation, ca_certs):\n    if disable_validation:\n        cert_reqs = ssl.CERT_NONE\n    else:\n        cert_reqs = ssl.CERT_REQUIRED\n    context = ssl.SSLContext(ssl.PROTOCOL_SSLv23)\n    context.options |= ssl.OP_NO_SSLv2 | ssl.OP_NO_SSLv3\n    context.verify_mode = cert_reqs\n    if ca_certs:\n        context.load_verify_locations(ca_certs)\n    if cert_file:\n        context.load_cert_chain(cert_file, key_file)\n    return context.wrap_socket(sock)\n```",
+      "poc_video_notes": "PoC video not feasible — POODLE exploitation requires a controlled network environment with MITM capability. The vulnerability is well-documented (CVE-2014-3566) and the susceptible code path is verified through static analysis."
+    },
+    {
+      "severity": "medium",
+      "location": "python2/httplib2/__init__.py:1039-1040",
+      "description": "When `debuglevel > 0`, the HTTPS connection's `connect()` method prints proxy credentials (username and password) in plaintext to stdout. The debug print statement includes `proxy_user` and `proxy_pass` as part of a tuple, leaking authentication credentials to application logs, console output, or any log aggregation system.",
+      "impact": "Proxy credentials (username and password) are exposed in plaintext in application logs. In environments where debug logging is enabled (even temporarily for troubleshooting), proxy credentials can be captured by anyone with access to logs, log aggregation systems (e.g., Splunk, ELK, CloudWatch), or stdout. This can lead to proxy server compromise and unauthorized network access.",
+      "verified": true,
+      "attack_path": "1. Developer or ops team enables debug logging (`httplib2.debuglevel = 1`) for troubleshooting.\n2. Application makes HTTPS requests through an authenticated proxy.\n3. httplib2 prints `proxy: (proxy_host, proxy_port, proxy_rdns, proxy_user, proxy_pass)` to stdout (line 1040).\n4. Proxy username and password appear in application logs, container stdout, or log aggregation.\n5. Attacker with access to logs (insider, compromised log system, or misconfigured log storage) extracts proxy credentials.\n6. Attacker uses stolen credentials to access the proxy server or pivot within the network.",
+      "evidence": [
+        "python2/httplib2/__init__.py:1039-1040 - print \"proxy: %s\" % str((proxy_host, proxy_port, proxy_rdns, proxy_user, proxy_pass))"
+      ],
+      "remediation": "Redact sensitive fields before logging:\n\n```python\nif use_proxy:\n    print \"proxy: %s\" % str((proxy_host, proxy_port, proxy_rdns,\n        proxy_user and '****', proxy_pass and '****'))\n```"
+    }
+  ]
+}
