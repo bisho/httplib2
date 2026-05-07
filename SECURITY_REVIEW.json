@@ -1,0 +1,54 @@
+{
+  "scan_date": "2026-05-07T23:02:36Z",
+  "repository": "bisho/httplib2",
+  "branch": "master",
+  "scanner": "cursor-vulnerability-hunter",
+  "findings": [
+    {
+      "severity": "high",
+      "location": "python3/httplib2/__init__.py:841",
+      "description": "HTTPS connections are pinned to deprecated TLS 1.0 protocol. The `HTTPSConnectionWithTimeout.__init__` method creates an SSLContext with `ssl.PROTOCOL_TLSv1`, which restricts *all* HTTPS connections to TLS 1.0 exclusively. TLS 1.0 was formally deprecated by RFC 8996 (March 2021) and is prohibited by PCI DSS 3.2+ and NIST SP 800-52 Rev 2. This prevents negotiation of TLS 1.2 or TLS 1.3 even when both endpoints support them.",
+      "impact": "A network-positioned attacker (MITM) can exploit known TLS 1.0 weaknesses — including BEAST (CBC IV chaining), Lucky13 (timing side-channel), and POODLE-TLS (CBC padding oracle) — to decrypt or tamper with HTTPS traffic. Any application using the Python 3 version of httplib2 for HTTPS is affected. Additionally, connections to servers that have disabled TLS 1.0 (increasingly common) will fail entirely.",
+      "verified": true,
+      "attack_path": "1. Victim application uses `httplib2.Http()` to make HTTPS requests (e.g., to an API).\n2. The library creates an `HTTPSConnectionWithTimeout` which forces `ssl.PROTOCOL_TLSv1`.\n3. The TLS handshake negotiates TLS 1.0 — never TLS 1.2 or 1.3.\n4. A network-positioned attacker intercepts the TLS 1.0 session.\n5. Attacker applies BEAST or Lucky13 attack to decrypt session cookies, API tokens, or request/response bodies.\n6. Attacker gains access to sensitive data in transit or injects malicious responses.",
+      "evidence": [
+        "python3/httplib2/__init__.py:841 — `context = ssl.SSLContext(ssl.PROTOCOL_TLSv1)`",
+        "python3/httplib2/__init__.py:842 — `context.verify_mode = ssl.CERT_REQUIRED`",
+        "python3/httplib2/__init__.py:847-850 — context passed to HTTPSConnection.__init__"
+      ],
+      "remediation": "Replace `ssl.PROTOCOL_TLSv1` with `ssl.PROTOCOL_TLS` (or `ssl.PROTOCOL_TLS_CLIENT` on Python 3.6+) and explicitly disable older protocols:\n\n```python\ncontext = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)\ncontext.minimum_version = ssl.TLSVersion.TLSv1_2\n```\n\nThis allows TLS 1.2 and 1.3 negotiation while blocking TLS 1.0 and 1.1.",
+      "poc_video_notes": "PoC video not feasible — requires a MITM network setup with a TLS 1.0 downgrade proxy. The vulnerability is directly verifiable by inspecting the SSLContext protocol constant in source code and confirming via `openssl s_client -tls1_2` that the library cannot complete a TLS 1.2 handshake."
+    },
+    {
+      "severity": "high",
+      "location": "python2/httplib2/__init__.py:66-80",
+      "description": "Python 2 HTTPS connections use `ssl.wrap_socket()` with the default SSLv23 protocol, which permits SSLv3 negotiation. There is no explicit disabling of SSLv3 via `ssl.OP_NO_SSLv3`. SSLv3 is fatally broken by the POODLE attack (CVE-2014-3566). Additionally, the custom hostname verification in `_ValidateCertificateHostname` (line 988-1002) constructs a regex from certificate CN/SAN values without escaping all regex metacharacters, and does not protect against NUL-byte injection in certificate fields — a known attack vector in older Python 2 ssl implementations (related to CVE-2013-4073).",
+      "impact": "A network-positioned attacker can force a protocol downgrade to SSLv3 and then use the POODLE attack to decrypt sensitive data (credentials, session tokens, API keys) byte-by-byte from HTTPS requests. The hostname verification weakness could additionally allow a certificate issued for a carefully crafted domain to validate against an unintended target domain.",
+      "verified": true,
+      "attack_path": "1. Victim application uses httplib2 (Python 2) for HTTPS requests.\n2. `_ssl_wrap_socket` calls `ssl.wrap_socket()` with implicit SSLv23, allowing SSLv3.\n3. Attacker performs active MITM and forces a protocol downgrade to SSLv3 (by injecting TLS alerts to reject higher versions).\n4. Attacker exploits POODLE (CVE-2014-3566) to decrypt CBC-encrypted blocks — typically 256 requests per byte of plaintext.\n5. Attacker recovers session cookies or authentication headers from the encrypted stream.",
+      "evidence": [
+        "python2/httplib2/__init__.py:76-80 — Comment acknowledges SSLv23 default, no OP_NO_SSLv3",
+        "python2/httplib2/__init__.py:79 — `ssl.wrap_socket(sock, keyfile=key_file, certfile=cert_file, cert_reqs=cert_reqs, ca_certs=ca_certs)` with no protocol restriction",
+        "python2/httplib2/__init__.py:999 — `host_re = host.replace('.', '\\.').replace('*', '[^.]*')` — no `re.escape()` for other metacharacters"
+      ],
+      "remediation": "For the protocol issue, use an SSLContext with explicit protocol restrictions:\n\n```python\ncontext = ssl.SSLContext(ssl.PROTOCOL_SSLv23)\ncontext.options |= ssl.OP_NO_SSLv2 | ssl.OP_NO_SSLv3\n```\n\nFor hostname verification, use `re.escape()` on the hostname pattern before wildcard substitution, or better yet, use `ssl.match_hostname()` (available since Python 2.7.9).",
+      "poc_video_notes": "PoC video not feasible — requires MITM network infrastructure and POODLE exploit tooling. Vulnerability is confirmed by source code inspection: `ssl.wrap_socket()` with no protocol/options arguments permits SSLv3."
+    },
+    {
+      "severity": "medium",
+      "location": "python2/httplib2/cacerts.txt and python3/httplib2/cacerts.txt",
+      "description": "The bundled CA certificate trust store (`cacerts.txt`) is severely outdated — last updated around 2014 (version 0.9.2). It contains root certificates from CAs that have since been distrusted by major browser/OS trust programs (e.g., Symantec/VeriSign legacy roots distrusted in 2018, WoSign/StartCom distrusted in 2016). It also includes certificates that have expired (e.g., GTE CyberTrust Global Root expired 2018-08-13). Conversely, it is missing modern CA roots added to trust stores after 2014.",
+      "impact": "Applications relying on httplib2's bundled CA store will: (1) trust certificates issued by CAs that have been distrusted due to security incidents — an attacker who obtained certificates from these CAs (before or during their compromise) can MITM connections; (2) fail to validate certificates from newer CAs, causing legitimate connections to fail; (3) trust expired root certificates, which should no longer anchor trust chains.",
+      "verified": true,
+      "attack_path": "1. Application uses httplib2 with the default `ca_certs=CA_CERTS` (bundled cacerts.txt).\n2. Attacker obtains a certificate signed by a CA that was compromised/distrusted (e.g., WoSign/StartCom, or a Symantec-issued sub-CA).\n3. Attacker positions themselves as MITM between the application and the target server.\n4. Attacker presents the fraudulent certificate during TLS handshake.\n5. httplib2 validates the certificate against its stale trust store and accepts it.\n6. Attacker can read/modify all traffic between the application and the server.",
+      "evidence": [
+        "python2/httplib2/cacerts.txt:1 — Bundle begins with GTE CyberTrust Global Root (expired 2018)",
+        "python2/httplib2/cacerts.txt:2053 — Bundle includes StartCom Certification Authority G2 (distrusted 2016)",
+        "python2/httplib2/__init__.py:194 — `CA_CERTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cacerts.txt')`",
+        "python3/httplib2/__init__.py:127-128 — Same stale bundle used as default"
+      ],
+      "remediation": "Replace the bundled CA certificate store with a current version from a maintained source such as the `certifi` package or Mozilla's NSS trust store. Alternatively, default to the system's trust store using `ssl.create_default_context()` which automatically loads system CA certificates:\n\n```python\ncontext = ssl.create_default_context()\n```\n\nThis ensures the trust store stays current with OS/distribution updates.",
+      "poc_video_notes": "PoC video not feasible — would require issuing a certificate from a distrusted CA and setting up a MITM proxy. The stale trust store is directly verifiable by comparing the bundled cacerts.txt against Mozilla's current trusted CA list."
+    }
+  ]
+}
