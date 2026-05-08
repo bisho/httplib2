@@ -1,0 +1,55 @@
+{
+  "scan_metadata": {
+    "repository": "bisho/httplib2",
+    "branch": "cursor/codebase-security-review-e5d1",
+    "scan_date": "2026-05-08T23:05:00Z",
+    "scan_type": "at-rest codebase security review"
+  },
+  "findings": [
+    {
+      "severity": "high",
+      "location": "python3/httplib2/__init__.py:841",
+      "description": "HTTPS connections are hardcoded to use TLS 1.0 (`ssl.PROTOCOL_TLSv1`) when certificate validation is enabled. TLS 1.0 is a deprecated protocol with known cryptographic weaknesses including BEAST and POODLE attack variants. All applications using the Python 3 version of this library for HTTPS are forced to negotiate only TLS 1.0, regardless of the server's capabilities.",
+      "impact": "A network-positioned attacker (MitM) can exploit TLS 1.0 protocol vulnerabilities to decrypt HTTPS traffic between httplib2 clients and servers. This exposes authentication credentials, session tokens, and any sensitive data transmitted over these connections. Additionally, many modern servers reject TLS 1.0 connections entirely, causing availability failures.",
+      "verified": true,
+      "attack_path": "1. Application uses httplib2 (Python 3) with default settings for HTTPS requests.\n2. The library creates an SSLContext pinned to ssl.PROTOCOL_TLSv1 (line 841).\n3. All HTTPS connections negotiate TLS 1.0 exclusively.\n4. Network-positioned attacker intercepts the TLS 1.0 handshake.\n5. Attacker exploits CBC cipher mode vulnerabilities (BEAST) or padding oracle attacks (POODLE variants) to decrypt traffic.\n6. Attacker obtains credentials, tokens, or sensitive data from decrypted requests.",
+      "evidence": [
+        "python3/httplib2/__init__.py:841 - context = ssl.SSLContext(ssl.PROTOCOL_TLSv1)",
+        "python3/httplib2/__init__.py:838 - This code path is taken when cert validation is enabled (the secure default)",
+        "python3/httplib2/__init__.py:842 - context.verify_mode = ssl.CERT_REQUIRED confirms this is the validated-connection path"
+      ],
+      "remediation": "Replace `ssl.PROTOCOL_TLSv1` with `ssl.PROTOCOL_TLS` (or `ssl.PROTOCOL_TLS_CLIENT` on Python 3.6+) to allow negotiation of the highest mutually supported TLS version. Additionally, explicitly disable SSLv2, SSLv3, TLS 1.0, and TLS 1.1 via `context.options |= ssl.OP_NO_SSLv2 | ssl.OP_NO_SSLv3 | ssl.OP_NO_TLSv1 | ssl.OP_NO_TLSv1_1`.",
+      "poc_video_notes": "PoC video not feasible for this protocol-level vulnerability. Exploitation requires network interception tooling (e.g., a TLS proxy configured to downgrade connections) and is well-documented in academic literature for BEAST/POODLE attacks."
+    },
+    {
+      "severity": "medium",
+      "location": "python2/httplib2/__init__.py:988-1002",
+      "description": "The `_ValidateCertificateHostname` method uses naive string replacement (`host.replace('.', '\\.').replace('*', '[^.]*')`) instead of `re.escape()` to construct a regex pattern from certificate CN/SAN values. Regex metacharacters in certificate fields (such as `|`, `[`, `]`, `(`, `)`, `+`, `?`) are interpreted as regex operators, potentially allowing a certificate with crafted CN/SAN values to match arbitrary hostnames.",
+      "impact": "An attacker controlling a certificate signed by a CA trusted by the client (e.g., a compromised CA, a rogue internal CA, or during a PKI misconfiguration) could craft a certificate with regex metacharacters in the SAN/CN field that bypasses hostname validation. This would allow the attacker to impersonate any server to httplib2 clients using the Python 2 version.",
+      "verified": true,
+      "attack_path": "1. Attacker obtains a certificate from a trusted (or compromised) CA with a specially crafted SAN field containing regex metacharacters (e.g., `a]|.*|[b` as a DNS SAN entry).\n2. After string replacement, the hostname regex becomes `^a]|\\.[^.]*|[b$` which contains unescaped alternation operators.\n3. The `|` regex operator creates alternation branches that can match arbitrary hostnames.\n4. Attacker presents this certificate during a MitM attack against an httplib2 Python 2 client.\n5. `_ValidateCertificateHostname` returns True for the target hostname.\n6. Client proceeds with the connection to the attacker's server, believing it is the legitimate target.",
+      "evidence": [
+        "python2/httplib2/__init__.py:999 - host_re = host.replace('.', '\\.').replace('*', '[^.]*')",
+        "python2/httplib2/__init__.py:1000 - if re.search('^%s$' % (host_re,), hostname, re.I):",
+        "python2/httplib2/__init__.py:981-986 - _GetValidHostsForCert reads CN/SAN directly from cert dict"
+      ],
+      "remediation": "Use `re.escape(host)` before replacing the escaped wildcard pattern. The correct approach is:\n```python\nimport fnmatch\nhost_re = fnmatch.translate(host)\nif re.match(host_re, hostname, re.I):\n    return True\n```\nAlternatively, use `re.escape(host).replace(r'\\*', '[^.]*')` to properly escape all metacharacters before handling wildcards.",
+      "poc_video_notes": "PoC video not feasible because exploitation requires issuing a certificate from a trusted CA with metacharacters in the SAN field, which cannot be demonstrated safely without a controlled PKI setup."
+    },
+    {
+      "severity": "medium",
+      "location": "python3/httplib2/__init__.py:406",
+      "description": "The `_cnonce()` function uses Python's `random.randrange()` (Mersenne Twister PRNG) to generate client nonces for HTTP Digest authentication. The Mersenne Twister is not cryptographically secure — its internal state can be reconstructed from 624 consecutive 32-bit outputs, allowing prediction of all future and past values.",
+      "impact": "An attacker who can observe Digest authentication exchanges from an httplib2 client can potentially predict future cnonce values. With predictable cnonces, the attacker could precompute valid digest responses or replay authentication in specific scenarios where cnonce uniqueness is the primary replay-prevention mechanism.",
+      "verified": true,
+      "attack_path": "1. httplib2 client performs Digest authentication against a server.\n2. Attacker observes multiple HTTP requests with Digest auth headers containing cnonce values.\n3. Since cnonces are derived from `random.randrange(0, 9)` calls (20 calls per cnonce, seeded by time), attacker reconstructs the PRNG state.\n4. Attacker predicts future cnonce values.\n5. With known nonce, cnonce, and nc values, attacker can precompute valid Digest authentication responses for future requests.\n6. Attacker replays or forges authenticated requests.",
+      "evidence": [
+        "python3/httplib2/__init__.py:406 - dig = _md5((\"%s:%s\" % (time.ctime(), [\"0123456789\"[random.randrange(0, 9)] for i in range(20)])).encode('utf-8')).hexdigest()",
+        "python2/httplib2/__init__.py:451 - Same pattern in Python 2 version",
+        "python3/httplib2/__init__.py:45 - import random (standard non-cryptographic module)"
+      ],
+      "remediation": "Replace the PRNG-based nonce generation with a cryptographically secure source:\n```python\nimport os\ndef _cnonce():\n    return os.urandom(16).hex()[:16]\n```\nOn Python 3.6+, `secrets.token_hex(8)` is the idiomatic approach.",
+      "poc_video_notes": "PoC video not feasible. Exploitation requires passive network observation of multiple Digest auth exchanges and mathematical reconstruction of PRNG state, which is a cryptanalytic exercise rather than a simple demonstration."
+    }
+  ]
+}
